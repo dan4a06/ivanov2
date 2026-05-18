@@ -10,10 +10,11 @@ from PyQt5.QtWidgets import (
     QHBoxLayout, QTableWidget, QTableWidgetItem, QPushButton,
     QDialog, QFormLayout, QLineEdit, QDoubleSpinBox, QSpinBox,
     QComboBox, QDateEdit, QLabel, QMessageBox, QHeaderView,
-    QGroupBox, QTextEdit
+    QGroupBox, QTextEdit, QTableView, QStyledItemDelegate
 )
-from PyQt5.QtCore import Qt, QDate
-from PyQt5.QtGui import QFont
+from PyQt5.QtSql import QSqlDatabase, QSqlRelationalTableModel, QSqlRelation, QSqlRelationalDelegate
+from PyQt5.QtCore import Qt, QDate, QSize
+from PyQt5.QtGui import QFont, QIcon
 
 from database import Database
 
@@ -620,6 +621,139 @@ class ReportsTab(QWidget):
             set_item(self.revenue_table, i, 1, r['times_rented'])
             set_item(self.revenue_table, i, 2, f"{r['total_income']:.2f}")
 
+# ──────────────── Делегат для QSqlRelationalTableModel ────────────────
+
+class BookDelegate(QStyledItemDelegate):
+    """
+    Колонки таблицы books (0-based, с учётом id):
+      0 – id (скрыт)
+      1 – title
+      2 – author
+      3 – genre_id  → заменяется на name через QSqlRelation
+      4 – deposit   → QDoubleSpinBox (не трогаем, оставим строку)
+      5 – rental_price
+      6 – total_copies → QSpinBox
+    """
+    def createEditor(self, parent, options, index):
+        if index.column() == 6:           # total_copies
+            editor = QSpinBox(parent)
+            editor.setRange(1, 100)
+            return editor
+        if index.column() in (4, 5):      # deposit / rental_price
+            editor = QDoubleSpinBox(parent)
+            editor.setRange(0, 100000)
+            editor.setDecimals(2)
+            return editor
+        return super().createEditor(parent, options, index)
+
+    def setEditorData(self, editor, index):
+        if index.column() == 6:
+            try:
+                val = int(index.model().data(index, Qt.EditRole) or 1)
+            except (ValueError, TypeError):
+                val = 1
+            editor.setValue(val)
+        elif index.column() in (4, 5):
+            try:
+                val = float(index.model().data(index, Qt.EditRole) or 0)
+            except (ValueError, TypeError):
+                val = 0.0
+            editor.setValue(val)
+        else:
+            super().setEditorData(editor, index)
+
+    def setModelData(self, editor, model, index):
+        if index.column() == 6:
+            model.setData(index, editor.value(), Qt.EditRole)
+        elif index.column() in (4, 5):
+            model.setData(index, editor.value(), Qt.EditRole)
+        else:
+            super().setModelData(editor, model, index)
+
+    def updateEditorGeometry(self, editor, options, index):
+        editor.setGeometry(options.rect)
+
+
+# ──────────────── Вкладка с QSqlRelationalTableModel ─────────────────
+
+class BooksRelationalTab(QWidget):
+    """
+    Вкладка «Книги (SQL-модель)» — прямое редактирование через
+    QSqlRelationalTableModel + делегаты (аналог примера из методички).
+    """
+    def __init__(self, db_path: str):
+        super().__init__()
+        layout = QVBoxLayout(self)
+
+        # Подключаем Qt-драйвер SQLite (если ещё не подключён)
+        if not QSqlDatabase.contains("qt_lib_conn"):
+            qdb = QSqlDatabase.addDatabase("QSQLITE", "qt_lib_conn")
+            qdb.setDatabaseName(db_path)
+            qdb.open()
+
+        self.model = QSqlRelationalTableModel(self,
+                         QSqlDatabase.database("qt_lib_conn"))
+        self.model.setTable("books")
+        self.model.setEditStrategy(QSqlRelationalTableModel.OnFieldChange)
+
+        # Заголовки
+        self.model.setHeaderData(1, Qt.Horizontal, "Название")
+        self.model.setHeaderData(2, Qt.Horizontal, "Автор")
+        self.model.setHeaderData(3, Qt.Horizontal, "Жанр")
+        self.model.setHeaderData(4, Qt.Horizontal, "Залог (₽)")
+        self.model.setHeaderData(5, Qt.Horizontal, "Прокат (₽)")
+        self.model.setHeaderData(6, Qt.Horizontal, "Экз.")
+
+        # Связь genre_id → genres.name
+        self.model.setRelation(3, QSqlRelation("genres", "id", "name"))
+        self.model.select()
+
+        self.view = QTableView()
+        self.view.setModel(self.model)
+        self.view.setAlternatingRowColors(True)
+        self.view.setSelectionBehavior(QTableView.SelectRows)
+
+        # Делегаты
+        dlg = BookDelegate(self)
+        self.view.setItemDelegateForColumn(4, dlg)   # deposit
+        self.view.setItemDelegateForColumn(5, dlg)   # rental_price
+        self.view.setItemDelegateForColumn(6, dlg)   # total_copies
+        # Для жанра используем стандартный реляционный делегат (combobox)
+        self.view.setItemDelegateForColumn(3, QSqlRelationalDelegate(self.view))
+
+        # Скрыть колонку id
+        self.view.horizontalHeader().hideSection(0)
+        self.view.resizeColumnsToContents()
+        self.view.horizontalHeader().setStretchLastSection(True)
+
+        layout.addWidget(self.view)
+
+        # Кнопки добавить / удалить / обновить
+        btns = QHBoxLayout()
+        btn_add = QPushButton("+ Добавить строку")
+        btn_del = QPushButton("🗑 Удалить строку")
+        btn_ref = QPushButton("🔄 Обновить")
+        for b in (btn_add, btn_del, btn_ref):
+            btns.addWidget(b)
+        btns.addStretch()
+        layout.addLayout(btns)
+
+        btn_add.clicked.connect(self._add_row)
+        btn_del.clicked.connect(self._del_row)
+        btn_ref.clicked.connect(self.refresh)
+
+    def _add_row(self):
+        row = self.model.rowCount()
+        self.model.insertRow(row)
+
+    def _del_row(self):
+        idx = self.view.currentIndex()
+        if idx.isValid():
+            self.model.removeRow(idx.row())
+            self.model.select()
+
+    def refresh(self):
+        self.model.select()
 
 # ──────────────────────── Главное окно ───────────────────────────
 
@@ -631,6 +765,8 @@ class MainWindow(QMainWindow):
 
         self.db = Database('library.db')
         tabs = QTabWidget()
+        self.books_sql_tab = BooksRelationalTab('library.db')
+        tabs.addTab(self.books_sql_tab, '🗂 Книги (SQL)')
 
         self.genres_tab  = GenresTab(self.db)
         self.books_tab   = BooksTab(self.db)
